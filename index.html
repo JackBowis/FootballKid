@@ -1,0 +1,733 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Goon Gridiron</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #10151c; color: #fff; font-family: "Segoe UI", Arial, sans-serif;
+         display: flex; flex-direction: column; align-items: center; padding: 10px; user-select: none; }
+  #layout { display: flex; gap: 12px; justify-content: center; align-items: stretch; width: 100%; }
+  #wrap { width: min(calc(96vw - 272px), calc(100vh - 165px), 640px); min-width: 320px; }
+  #log { flex: 0 0 260px; display: flex; flex-direction: column; background: #1e2733; border-radius: 6px; padding: 8px; }
+  #log h2 { font-size: 13px; letter-spacing: 1px; color: #8fa3b8; text-align: center; margin-bottom: 6px; }
+  #logBody { flex: 1; position: relative; min-height: 0; }
+  #logList { position: absolute; inset: 0; overflow-y: auto; list-style: none; font-size: 13px; line-height: 1.5; }
+  #logList li { background: #10151c; border-radius: 5px; padding: 6px 8px; margin-bottom: 6px; }
+  #logList small { display: block; color: #8fa3b8; }
+  #logList em { display: block; color: #ff8c1a; font-style: normal; font-weight: 700; }
+  @media (max-width: 640px) {       /* no room beside the field: log goes underneath */
+    #layout { flex-direction: column; align-items: center; }
+    #wrap { width: 96vw; }
+    #log { flex: 0 0 220px; width: 96vw; min-width: 320px; }
+  }
+  #panel { display: grid; grid-template-columns: 1fr 2.4fr 1fr 1fr; gap: 6px; margin-bottom: 8px; }
+  .stat { background: #1e2733; border-radius: 6px; padding: 6px; text-align: center; }
+  .stat small { display: block; color: #8fa3b8; font-size: 11px; letter-spacing: 1px; }
+  .stat b { font-size: 18px; white-space: nowrap; }
+  #score { font-size: 16px; }
+  @media (max-width: 420px) { #score { font-size: 13px; } .stat small { letter-spacing: 0; } }
+  #powers { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; min-height: 24px; margin-bottom: 6px;
+            font-size: 12px; line-height: 16px; color: #8fa3b8; }
+  #powers span { border-radius: 12px; padding: 4px 10px; background: #1e2733; }
+  #powers span.ready { background: #ff8c1a; color: #111; font-weight: 700; }
+  #powers span.active { background: #fff; color: #111; font-weight: 700; }
+  #stage { position: relative; }
+  canvas { display: block; width: 100%; }
+  #overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+             justify-content: center; text-align: center; padding: 20px; gap: 14px; }
+  #overlay.dim { background: rgba(0, 0, 0, .72); }
+  #overlay.tackle { justify-content: flex-start; gap: 8px; text-shadow: 0 0 4px #000;
+                    background: linear-gradient(rgba(0, 0, 0, .85) 45%, transparent 56%); }
+  @media (max-width: 640px) { #overlay.tackle { padding: 8px; gap: 2px; } #overlay.tackle h1 { font-size: 28px; }
+                              #overlay.tackle p { font-size: 14px; } }
+  #overlay h1 { font-size: 36px; }
+  #overlay p { font-size: 18px; line-height: 1.5; }
+  #overlay .count { font-size: 76px; font-weight: 900; text-shadow: 0 0 8px #000, 0 0 16px #000; }
+  .row { display: flex; gap: 16px; }
+  button { background: #ff8c1a; color: #111; border: 0; border-radius: 8px; padding: 14px 28px;
+           font-size: 20px; font-weight: 700; cursor: pointer; }
+  button:hover { filter: brightness(1.15); }
+  #help { margin-top: 8px; color: #8fa3b8; font-size: 13px; text-align: center; }
+</style>
+</head>
+<body>
+<div id="layout">
+<div id="wrap">
+  <div id="panel">
+    <div class="stat"><small>TIME</small><b id="time"></b></div>
+    <div class="stat"><small>SCORE</small><b id="score"></b></div>
+    <div class="stat"><small>DOWN</small><b id="down"></b></div>
+    <div class="stat"><small id="togoLabel">TO GAIN</small><b id="togo"></b></div>
+  </div>
+  <div id="powers"></div>
+  <div id="stage">
+    <canvas id="field" width="560" height="560"></canvas>
+    <div id="overlay"></div>
+  </div>
+  <div id="help">Move: WASD or Arrow keys (tap for one tile, hold to dash). Score 3 touchdowns before the clock runs out.</div>
+</div>
+<aside id="log">
+  <h2>PLAY LOG</h2>
+  <div id="logBody"><ol id="logList"></ol></div>
+</aside>
+</div>
+
+<script>
+// Rows are yards: 0..99 is the field, -2..-1 your end zone, 100..101 the opponent's.
+// A yard line Y is the bottom edge of row Y, so entering row Y means you have reached it.
+const COLS = 7, TILE = 80, MIN_ROW = -2, MAX_ROW = 101, GOAL = 100;
+const START = 20, GAME_MS = 120000, PASS_MS = 7000, COUNT_MS = 3000, RESULT_MS = 2600;
+const DASH_DELAY_MS = 500, DASH_STEP_MS = 50;
+const POWER_STEP_YARDS = 10, POWER_STEP_CHANCE = 0.25;   // odds of a power-up per full 10 yards gained
+const POWERS = {
+  slippery: { name: 'SLIPPERY', play: 'PASS', text: 'move through goons until you catch it' },
+  jump:     { name: 'JUMP',     play: 'RUN',  text: 'run into a goon to leap over it if the far tile is empty' }
+};
+let owned, active;      // power-ups waiting to be used, and the one in use this play
+const held = new Map();   // direction key code -> ms held, oldest press first
+let dashWait = 0;         // ms until the next dash step
+
+const canvas = document.getElementById('field');
+const ctx = canvas.getContext('2d');
+const overlay = document.getElementById('overlay');
+const $ = id => document.getElementById(id);
+
+let phase;          // 'intro' | 'select' | 'countdown' | 'play' | 'result' | 'over'
+let clock, score, tds, down, los, lineToGain, player, goons, plays;
+let playType, target, passTime, passStart, countTime, goonTime, resultTime, madeLine, downed;
+
+const key = (x, y) => x + ',' + y;
+const rand = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+const ordinal = n => ['1st', '2nd', '3rd', '4th'][n - 1];
+const spotName = y => y === 50 ? 'the 50' : y < 50 ? `your own ${y}` : `the opponent's ${GOAL - y}`;
+const goalToGo = () => lineToGain >= GOAL;
+const distance = () => Math.max(0, (goalToGo() ? GOAL : lineToGain) - player.y);
+const timeText = () => {
+  const s = Math.ceil(clock / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
+
+function newGame() {
+  clock = GAME_MS; score = 0; tds = 0; goonTime = 0;
+  plays = 0; $('logList').innerHTML = '';
+  owned = { slippery: false, jump: false };
+  resetDrive();
+  startDown();
+}
+
+function resetDrive() {
+  down = 1; los = START; lineToGain = START + 10;
+}
+
+function startDown() {
+  player = { x: 3, y: los, hasBall: true };
+  goons = new Map();
+  target = null; playType = null; madeLine = false; downed = false; active = null;
+  phase = 'select';
+  const toGo = goalToGo() ? `${GOAL - los} yards to the end zone` : `${lineToGain - los} yards to the line to gain`;
+  show(`<h1>CHOOSE YOUR PLAY</h1>
+    <p>${ordinal(down)} down<br>Line of scrimmage: ${spotName(los)}<br>${toGo}</p>
+    <div class="row">
+      <button onclick="choosePlay('PASS')">A / &larr; PASS</button>
+      <button onclick="choosePlay('RUN')">RUN D / &rarr;</button>
+    </div>
+    ${Object.entries(POWERS).filter(([id]) => owned[id])
+      .map(([, p]) => `<p><b>${p.name}</b> ready for your next ${p.play}</p>`).join('')}`);
+}
+
+function choosePlay(type) {
+  if (phase !== 'select') return;
+  playType = type;
+  for (const [id, power] of Object.entries(POWERS))
+    if (power.play === type && owned[id]) { owned[id] = false; active = id; }
+  const chance = tds === 0 ? 0.25 : 0.35;
+  for (let y = player.y + 1; y <= MAX_ROW; y++)
+    for (let x = 0; x < COLS; x++)
+      if (Math.random() < chance) goons.set(key(x, y), { x, y, foot: rand(0, 1) });
+
+  if (type === 'PASS') {
+    player.hasBall = false;
+    const lo = Math.min(los + 10, GOAL), hi = Math.min(los + 20, MAX_ROW);
+    const open = [];
+    for (let y = lo; y <= hi; y++)
+      for (let x = 0; x < COLS; x++)
+        if (!goons.has(key(x, y))) open.push({ x, y });
+    if (open.length) target = open[rand(0, open.length - 1)];
+    else {                      // every tile covered: clear one
+      target = { x: rand(0, COLS - 1), y: rand(lo, hi) };
+      goons.delete(key(target.x, target.y));
+    }
+    passStart = { x: player.x, y: player.y };
+    passTime = 0;
+  }
+  countTime = 0;
+  phase = 'countdown';
+  show('<div class="count">DOWN</div>', false);
+}
+
+function move(dx, dy) {
+  let x = player.x + dx, y = player.y + dy;
+  const inBounds = () => x >= 0 && x < COLS && y >= MIN_ROW && y <= MAX_ROW;
+  if (!inBounds()) return;
+  const goon = goons.get(key(x, y));
+  if (goon && active === 'jump') {
+    x += dx; y += dy;                             // the tile on the far side
+    if (!inBounds() || goons.has(key(x, y))) return tackled(goon);
+  } else if (goon && active !== 'slippery') {
+    if (player.hasBall) tackled(goon);
+    return;
+  }
+  player.x = x; player.y = y;
+  checkProgress();
+}
+
+// Only counts while the player has the ball.
+function checkProgress() {
+  if (!player.hasBall) return;
+  if (player.y >= GOAL) return touchdown();
+  if (player.y >= lineToGain) madeLine = true;
+}
+
+function moveGoons() {
+  const dirs = [[0, 0], [0, 1], [0, -1], [-1, 0], [1, 0]];
+  const order = [...goons.values()];
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = rand(0, i);
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  for (const g of order) {
+    const [dx, dy] = dirs[rand(0, 4)];
+    const x = g.x + dx, y = g.y + dy;
+    if ((!dx && !dy) || x < 0 || x >= COLS || y < MIN_ROW || y > MAX_ROW || goons.has(key(x, y))) continue;
+    if (x === player.x && y === player.y) {
+      if (player.hasBall) return tackled(g);
+      continue;
+    }
+    goons.delete(key(g.x, g.y));
+    g.x = x; g.y = y;
+    goons.set(key(x, y), g);
+  }
+}
+
+function tackled(tackler) {
+  goons.delete(key(tackler.x, tackler.y));
+  downed = true;
+  const gained = player.y - los;
+  const outcome = gained > 0 ? `Gain of ${yards(gained)}` : gained < 0 ? `Loss of ${yards(-gained)}` : 'No gain';
+  endDown(player.y, 'TACKLED!', `You gained ${gained} yards on that ${playType}`, outcome);
+}
+
+function endDown(spot, title, text, outcome) {
+  spot = Math.max(1, spot);   // a tackle in your own end zone is spotted at your 1
+  let note = '';
+  const earned = award(spot - los);
+  const tag = madeLine ? 'FIRST DOWN' : down === 4 ? 'TURNOVER ON DOWNS' : '';
+  logPlay(outcome, [tag, earned && `EARNED ${earned.name}`].filter(Boolean).join('<br>'));   // before the down and line of scrimmage change
+  if (madeLine) {
+    down = 1; los = spot; lineToGain = spot + 10;
+    note = 'FIRST DOWN!';
+  } else if (down === 4) {
+    resetDrive();
+    note = 'Turnover on downs. Back to your own 20.';
+  } else {
+    down++; los = spot;
+  }
+  showResult(title, text, [note, powerNote(earned)].filter(Boolean).join('<br>'));
+}
+
+function touchdown() {
+  score += 7; tds++;
+  const earned = award(GOAL - los);
+  logPlay(`Gain of ${yards(GOAL - los)}`,
+    `TOUCHDOWN (Kids ${score} - 20 Goons)${earned ? `<br>EARNED ${earned.name}` : ''}`);
+  resetDrive();
+  if (tds >= 3) return gameOver();
+  showResult('TOUCHDOWN!', `Score: Kids ${score} - 20 Goons<br>Time remaining: ${timeText()}`, powerNote(earned));
+}
+
+// A long play can earn the power-up for the other kind of play: runs earn
+// Slippery (for a pass), passes earn Jump (for a run).
+function award(gain) {
+  const id = playType === 'RUN' ? 'slippery' : 'jump';
+  const chance = Math.floor(gain / POWER_STEP_YARDS) * POWER_STEP_CHANCE;
+  if (owned[id] || Math.random() >= chance) return null;
+  owned[id] = true;
+  return POWERS[id];
+}
+const powerNote = p => p ? `POWER-UP: ${p.name}! Next ${p.play}, ${p.text}.` : '';
+
+const yards = n => `${n} ${n === 1 ? 'yd' : 'yds'}`;
+
+// One entry per finished play, newest at the top.
+function logPlay(outcome, tag) {
+  const spot = los === 50 ? '50' : los < 50 ? `own ${los}` : `opp ${GOAL - los}`;
+  const toGo = goalToGo() ? 'Goal' : lineToGain - los;
+  const item = document.createElement('li');
+  item.innerHTML = `<small>#${++plays} &middot; ${ordinal(down)} &amp; ${toGo} at ${spot} &middot; ${timeText()}</small>
+    <b>${playType}</b>: ${outcome}${tag ? `<em>${tag}</em>` : ''}`;
+  $('logList').prepend(item);
+  $('logList').scrollTop = 0;
+}
+
+function showResult(title, text, note) {
+  phase = 'result';
+  resultTime = 0;
+  show(`<h1>${title}</h1><p>${text}</p>${note ? `<p><b>${note}</b></p>` : ''}<p><small>A / D, &larr; / &rarr;, Enter or Space to continue</small></p>`);
+  if (downed) overlay.className = 'tackle';
+}
+
+function afterResult() {
+  if (clock <= 0) gameOver();
+  else startDown();
+}
+
+function gameOver() {
+  phase = 'over';
+  const won = tds >= 3;
+  show(`<h1>${won ? 'VICTORY!' : 'DEFEAT'}</h1>
+    <p>${won ? `You beat the goons with ${timeText()} remaining.` : 'Time expired.'}<br>
+    Final score: Kids ${score} - 20 Goons</p>
+    <button onclick="newGame()">New Game</button>`);
+}
+
+function show(html, dim = true) {
+  overlay.innerHTML = html;
+  overlay.className = dim ? 'dim' : '';
+  overlay.style.display = html ? 'flex' : 'none';
+}
+
+// The most recently pressed key that is still held sets the dash direction.
+function dash(dt) {
+  const code = [...held.keys()].pop();
+  if (!code || held.get(code) < DASH_DELAY_MS) { dashWait = 0; return; }
+  dashWait -= dt;
+  if (dashWait <= 0) {
+    dashWait += DASH_STEP_MS;
+    move(...MOVES[code]);
+  }
+}
+
+function update(dt) {
+  // Hold time builds in every phase, so a key held before the snap dashes right away.
+  for (const [code, ms] of held) held.set(code, ms + dt);
+
+  if (phase === 'countdown') {
+    countTime += dt;
+    if (countTime >= COUNT_MS) { phase = 'play'; dashWait = 0; show(''); return; }
+    const word = ['DOWN', 'SET', 'HIKE!'][Math.floor(countTime / 1000)];
+    if (overlay.textContent !== word) show(`<div class="count">${word}</div>`, false);
+  } else if (phase === 'play') {
+    dash(dt);
+    if (phase !== 'play') return;   // the dash ended the down
+    clock = Math.max(0, clock - dt);
+    // Goons keep moving after 0:00 so the final down plays out normally.
+    goonTime += dt;
+    const step = tds >= 2 ? 800 : 1000;
+    if (goonTime >= step) { goonTime -= step; moveGoons(); }
+    if (phase === 'play' && playType === 'PASS' && !player.hasBall) {
+      passTime += dt;
+      if (passTime >= PASS_MS) {
+        if (player.x === target.x && player.y === target.y) {
+          player.hasBall = true;
+          target = null;
+          active = null;
+          checkProgress();
+          const goon = goons.get(key(player.x, player.y));
+          if (goon && phase === 'play') tackled(goon);
+        } else {
+          endDown(los, 'INCOMPLETE PASS', "You weren't on the target.", 'Incomplete');
+        }
+      }
+    }
+  } else if (phase === 'result') {
+    resultTime += dt;
+    if (resultTime >= RESULT_MS) afterResult();
+  }
+}
+
+// ---------- Goon icons ----------
+// A heavy lineman facing you in a wide, low shuffle. This pose has his left foot
+// forward (right side of the icon); mirroring it gives the right-foot-forward frame.
+const limb = (d, color, width) =>
+  `<path d="${d}" fill="none" stroke="#000" stroke-width="${width + 4}" stroke-linecap="round" stroke-linejoin="round"/>` +
+  `<path d="${d}" fill="none" stroke="${color}" stroke-width="${width}" stroke-linecap="round" stroke-linejoin="round"/>`;
+
+const GOON_POSE = `
+  <ellipse cx="40" cy="73" rx="31" ry="5" fill="#000" opacity=".25"/>
+  ${limb('M31 51 L17 55 L19 63', '#14652a', 11)}
+  <ellipse cx="17" cy="66" rx="8" ry="4.5" fill="#222" stroke="#000" stroke-width="1.5"/>
+  ${limb('M49 52 L63 60 L61 70', '#14652a', 13)}
+  <ellipse cx="64" cy="73.5" rx="11" ry="5.5" fill="#222" stroke="#000" stroke-width="1.5"/>
+  <path d="M58 72 L69 72" stroke="#fff" stroke-width="2"/>
+  <path d="M24 44 L56 44 L57 55 Q48 62 40 54 Q32 62 23 55 Z" fill="#14652a" stroke="#000" stroke-width="2"/>
+  ${limb('M21 30 L9 39', '#ffd500', 11)}
+  ${limb('M9 40 L13 49', '#d9a06b', 7)}
+  ${limb('M59 30 L72 36', '#ffd500', 11)}
+  ${limb('M72 36 L71 46', '#d9a06b', 7)}
+  <circle cx="13" cy="51" r="5" fill="#d9a06b" stroke="#000" stroke-width="2"/>
+  <circle cx="71" cy="48" r="5" fill="#d9a06b" stroke="#000" stroke-width="2"/>
+  <path d="M15 28 Q18 19 40 20 Q62 19 65 28 L58 34 Q62 46 54 49 Q40 53 26 49 Q18 46 22 34 Z"
+        fill="#ffd500" stroke="#000" stroke-width="2.5"/>`;
+
+const GOON_HELMET = `
+  <circle cx="40" cy="18" r="13.5" fill="#14652a" stroke="#000" stroke-width="2.5"/>
+  <path d="M40 5 L40 15" stroke="#ffd500" stroke-width="4"/>
+  <path d="M31 18 Q40 14 49 18 L47 27 Q40 31 33 27 Z" fill="#d9a06b" stroke="#000" stroke-width="1.5"/>
+  <path d="M30 22 L50 22 M32 27 L48 27 M40 22 L40 30" stroke="#ddd" stroke-width="2" fill="none"/>`;
+
+const MIRROR = 'translate(80 0) scale(-1 1)';
+function sprite(body) {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 80 80">${body}</svg>`;
+  const img = new Image();
+  img.src = 'data:image/svg+xml,' + encodeURIComponent(svg);
+  return img;
+}
+
+const goonFrames = ['', MIRROR].map(flip => sprite(`<g transform="${flip}">${GOON_POSE}</g>${GOON_HELMET}`));
+const GOON_FRAME_MS = 180;
+
+function drawGoon(g) {
+  // Each goon starts on a random foot so they don't move in lockstep.
+  const frame = (Math.floor(performance.now() / GOON_FRAME_MS) + (g.foot || 0)) % 2;
+  ctx.drawImage(goonFrames[frame], screenX(g.x) + 2, screenY(g.y) + 2, TILE - 4, TILE - 4);
+}
+
+// ---------- Player icons ----------
+// A skinny player seen from behind: purple jersey and helmet, white pants.
+const PURPLE = '#7b2cbf', SKIN = '#d9a06b', BALL_COLOR = '#e0761a';
+const SHADOW = '<ellipse cx="40" cy="73" rx="22" ry="4" fill="#000" opacity=".25"/>';
+const shoe = (x, y) => `<ellipse cx="${x}" cy="${y}" rx="6" ry="3.5" fill="#222" stroke="#000" stroke-width="1.5"/>`;
+const leg = (hip, knee, foot) =>
+  limb(`M${knee} L${foot}`, PURPLE, 4.5) + limb(`M${hip} L${knee}`, '#fff', 6.5) + shoe(...foot);
+const arm = (shoulder, elbow, hand) =>
+  limb(`M${elbow} L${hand}`, SKIN, 4) + limb(`M${shoulder} L${elbow}`, PURPLE, 5.5) +
+  `<circle cx="${hand[0]}" cy="${hand[1]}" r="3.5" fill="${SKIN}" stroke="#000" stroke-width="1.5"/>`;
+const football = (x, y, tilt) =>
+  `<g transform="translate(${x} ${y}) rotate(${tilt})"><ellipse rx="5.5" ry="8.5" fill="${BALL_COLOR}" stroke="#000" stroke-width="1.5"/>` +
+  '<path d="M0 -4 L0 4 M-2 -2 L2 -2 M-2 1 L2 1" stroke="#fff" stroke-width="1.2"/></g>';
+const torso =
+  `<path d="M33 46 L47 46 L49 54 L42 54 L40 51 L38 54 L31 54 Z" fill="#fff" stroke="#000" stroke-width="2"/>
+   <path d="M28 28 Q34 24 40 24 Q46 24 52 28 L47 48 L33 48 Z" fill="${PURPLE}" stroke="#000" stroke-width="2"/>
+   <text x="40" y="42" font-family="Arial" font-size="13" font-weight="bold" fill="#fff" text-anchor="middle">1</text>`;
+const helmetBack =
+  `<circle cx="40" cy="18" r="10.5" fill="${PURPLE}" stroke="#000" stroke-width="2"/>
+   <path d="M40 8 L40 28" stroke="#fff" stroke-width="3"/>`;
+// Head turned back over the right shoulder, chin slightly up, facemask below the eye.
+const helmetLooking =
+  `<g transform="rotate(-12 40 19)">
+   <circle cx="40" cy="18" r="11" fill="${PURPLE}" stroke="#000" stroke-width="2"/>
+   <path d="M30 14 Q39 4 49 12" fill="none" stroke="#fff" stroke-width="3"/>
+   <path d="M44 13 Q50 13 51 17 L50 25 Q47 29 43 27 Q40 20 44 13 Z" fill="${SKIN}" stroke="#000" stroke-width="1.5"/>
+   <circle cx="47.5" cy="17" r="1.7" fill="#000"/>
+   <path d="M42 21 L55 21 L54 27 L43 27 M49 21 L49 27" fill="none" stroke="#000" stroke-width="3.6" stroke-linejoin="round"/>
+   <path d="M42 21 L55 21 L54 27 L43 27 M49 21 L49 27" fill="none" stroke="#ddd" stroke-width="1.8" stroke-linejoin="round"/>
+   <circle cx="37" cy="20" r="2.5" fill="#000"/></g>`;
+
+const passSprite = sprite(SHADOW +
+  leg([36, 50], [29, 61], [26, 71]) + leg([44, 50], [52, 60], [55, 70]) +
+  arm([31, 29], [21, 27], [13, 19]) + torso +
+  arm([49, 29], [62, 31], [61, 18]) + football(62, 12, 30) + helmetBack);
+
+// Running stride seen from behind: one leg planted, the other bent with its foot
+// lifted but still below the knee. Mirroring swaps the legs.
+const strideLegs = leg([37, 50], [33, 61], [31, 72]) + leg([43, 50], [50, 58], [52, 66]) +
+  '<path d="M50 66 h1 M53 65 h1" stroke="#fff" stroke-width="1.5"/>';
+const runFrames = [
+  ['', arm([31, 29], [19, 35], [20, 23])],
+  [MIRROR, arm([31, 29], [22, 40], [16, 50])]
+].map(([flip, freeArm]) => sprite(
+  // Tucked carry, back to front: forearm cradles the ball on the far side, the
+  // body hides half of it, and the upper arm clamps it against the ribs.
+  `${SHADOW}<g transform="${flip}">${strideLegs}</g>${freeArm}
+   ${limb('M63 41 L51 49', SKIN, 4)}${football(54.5, 42, 25)}${torso}
+   ${limb('M49 29 L63 41', PURPLE, 5.5)}${helmetBack}`));
+
+const catchFrames = [['', 0], [MIRROR, 2]].map(([flip, sway]) => sprite(
+  `${SHADOW}<g transform="${flip}">${strideLegs}</g>${torso}
+   ${arm([31, 29], [19, 22], [23 + sway, 7])}${arm([49, 29], [61, 22], [57 + sway, 7])}${helmetLooking}`));
+
+const PLAYER_FRAME_MS = 150;
+
+// ---------- Tackle icon ----------
+// A goon sprawled across the player: the player's legs, head and flailing arm stick out.
+const impact = (x, y) =>
+  `<path transform="translate(${x} ${y})" d="M0 -8 L2 -2 L8 0 L2 2 L0 8 L-2 2 L-8 0 L-2 -2 Z"
+     fill="#fff" stroke="#000" stroke-width="1.5" stroke-linejoin="round"/>`;
+const tackleSprite = sprite(
+  `<ellipse cx="40" cy="66" rx="36" ry="10" fill="#000" opacity=".25"/>
+   ${leg([30, 60], [17, 51], [7, 56])}${leg([32, 65], [19, 70], [8, 73])}
+   ${limb('M29 62 L54 65', PURPLE, 13)}
+   ${arm([54, 60], [68, 52], [73, 42])}
+   <circle cx="64" cy="64" r="10" fill="${PURPLE}" stroke="#000" stroke-width="2"/>
+   <ellipse cx="66" cy="64" rx="6.5" ry="7" fill="${SKIN}" stroke="#000" stroke-width="1.5"/>
+   <path d="M62 59 l3 3 M65 59 l-3 3 M68 59 l3 3 M71 59 l-3 3 M63 68 q3 -3 6 0" fill="none" stroke="#000" stroke-width="1.4"/>
+   ${limb('M30 36 L17 27 L8 33', '#14652a', 11)}${shoe(8, 34)}
+   ${limb('M29 43 L17 43 L11 49', '#14652a', 11)}${shoe(11, 50)}
+   <ellipse cx="39" cy="44" rx="21" ry="16" transform="rotate(25 39 44)" fill="#ffd500" stroke="#000" stroke-width="2.5"/>
+   ${limb('M47 34 L63 43', '#ffd500', 11)}${limb('M63 43 L57 57', SKIN, 7)}
+   <circle cx="56" cy="58" r="5" fill="${SKIN}" stroke="#000" stroke-width="2"/>
+   ${limb('M33 50 L36 62', '#ffd500', 11)}${limb('M36 62 L49 69', SKIN, 7)}
+   <circle cx="50" cy="70" r="5" fill="${SKIN}" stroke="#000" stroke-width="2"/>
+   <g transform="translate(51 29) rotate(30) translate(-40 -18)">${GOON_HELMET}</g>
+   ${impact(70, 22)}${impact(22, 13)}`);
+
+// Four views of a spiral, nose up: the laces roll from the top, to the right side,
+// out of sight underneath, then back around the left side.
+const laces = (x, bow) =>
+  `<path d="M${x} 13 Q${x + bow} 20 ${x} 27 M${x - 3 + bow / 2} 16 h6 M${x - 3 + bow / 2} 20 h6 M${x - 3 + bow / 2} 24 h6"
+     fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>`;
+const sideLaces = side =>
+  `<path d="M${20 + side * 8.5} 13 Q${20 + side * 12} 20 ${20 + side * 8.5} 27 M${20 + side * 7} 16 h${side * 4} M${20 + side * 8} 20 h${side * 4} M${20 + side * 7} 24 h${side * 4}"
+     fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>`;
+const ballFrames = [laces(20, 0), sideLaces(1), '', sideLaces(-1)].map(lacing => sprite(
+  `<g transform="scale(2)"><path d="M20 2 Q38 20 20 38 Q2 20 20 2 Z" fill="${BALL_COLOR}" stroke="#4a2400" stroke-width="2.5"/>
+   <path d="M14 9 Q20 11 26 9 M14 31 Q20 29 26 31" fill="none" stroke="#fff" stroke-width="2"/>${lacing}</g>`));
+const SPIN_FRAME_MS = 70, BALL_SIZE = 44;
+
+function drawPlayer() {
+  // Legs only move while the ball is live.
+  const frame = phase === 'play' ? Math.floor(performance.now() / PLAYER_FRAME_MS) % 2 : 0;
+  let img;
+  if (downed) img = tackleSprite;
+  else if (playType === 'PASS' && phase === 'countdown') img = passSprite;
+  else img = (player.hasBall ? runFrames : catchFrames)[frame];
+  ctx.drawImage(img, screenX(player.x) + 2, screenY(player.y) + 2, TILE - 4, TILE - 4);
+}
+
+// ---------- Grass tiles ----------
+// Cartoon tufts, drawn softer than the players' black outlines so they stay in the background.
+const tuft = (x, y, fill, line) =>       // a clump of leaning, uneven blades
+  `<path d="M${x - 7} ${y} Q${x - 8} ${y - 6} ${x - 12} ${y - 10} Q${x - 5} ${y - 9} ${x - 3} ${y - 5}
+     Q${x - 3} ${y - 12} ${x + 1} ${y - 17} Q${x + 3} ${y - 10} ${x + 3} ${y - 5}
+     Q${x + 6} ${y - 11} ${x + 13} ${y - 13} Q${x + 8} ${y - 6} ${x + 7} ${y} Z"
+     fill="${fill}" stroke="${line}" stroke-width="2" stroke-linejoin="round"/>`;
+const blades = (x, y, line) =>
+  `<path d="M${x - 4} ${y} l-2 -5 M${x} ${y} v-7 M${x + 4} ${y} l2 -5"
+     fill="none" stroke="${line}" stroke-width="2" stroke-linecap="round"/>`;
+// Where the clump and the two sets of blades sit in each tile variation.
+const GRASS_LAYOUTS = [
+  [[20, 27], [60, 58], [28, 66]],
+  [[58, 66], [22, 22], [55, 24]],
+  [[56, 33], [18, 52], [40, 70]],
+  [[36, 64], [62, 20], [24, 36]]
+];
+const grassSet = (shade, fill, line) => GRASS_LAYOUTS.map(([clump, a, b]) => sprite(
+  `<rect width="80" height="80" fill="${shade}"/>${tuft(...clump, fill, line)}${blades(...a, line)}${blades(...b, line)}`));
+// Two shades give the field mown stripes, one every 5 yards.
+const grassTiles = ['#2e9e44', '#37ab4c'].map(shade => grassSet(shade, '#4fbf5b', '#1d6b2d'));
+const topEndZone = grassSet('#8e5bc2', '#a879d6', '#59318a');       // purple
+const bottomEndZone = grassSet('#dcbc1f', '#f2d94a', '#927a0a');    // yellow
+
+function drawGrass(x, y) {
+  // Picked from the tile's position, so the pattern stays put as the view scrolls.
+  const variant = Math.floor(Math.abs(Math.sin(x * 12.9898 + y * 78.233) * 43758.5453));
+  const tiles = y < 0 ? bottomEndZone : y >= GOAL ? topEndZone : grassTiles[Math.floor(y / 5) % 2];
+  ctx.drawImage(tiles[variant % GRASS_LAYOUTS.length], screenX(x), screenY(y), TILE, TILE);
+}
+
+// ---------- Drawing ----------
+const screenX = x => x * TILE;
+const screenY = y => (player.y + 4 - y) * TILE;   // top edge of row y
+
+function hLine(yard, color, width) {
+  const y = screenY(yard) + TILE;
+  ctx.fillStyle = color;
+  ctx.fillRect(0, y - width / 2, COLS * TILE, width);
+}
+
+// Tags on a yard line, clear of the yard numbers in the outer columns.
+function labelLine(yard, text, color) {
+  const y = screenY(yard) + TILE;
+  ctx.font = 'bold 16px Arial';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const x of [1.5 * TILE, (COLS - 1.5) * TILE]) {
+    ctx.fillStyle = color;
+    ctx.fillRect(x - 34, y - 11, 68, 22);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(text, x, y + 1);
+  }
+}
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const rows = [];
+  for (let y = player.y - 2; y <= player.y + 4; y++)
+    if (y >= MIN_ROW && y <= MAX_ROW) rows.push(y);
+
+  for (const y of rows)
+    for (let x = 0; x < COLS; x++) {
+      ctx.fillStyle = y < 0 ? '#dcbc1f' : y >= GOAL ? '#8e5bc2' : '#2e9e44';
+      ctx.fillRect(screenX(x), screenY(y), TILE, TILE);
+      drawGrass(x, y);
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(screenX(x), screenY(y), TILE, TILE);
+    }
+
+  for (let yard = 0; yard <= GOAL; yard += 5) hLine(yard, '#fff', 4);
+  hLine(los, '#0a1f8f', 8);
+  // Power-up thresholds. The line to gain (yellow, or the goal line) takes priority.
+  for (let gain = POWER_STEP_YARDS; gain / POWER_STEP_YARDS * POWER_STEP_CHANCE <= 1; gain += POWER_STEP_YARDS) {
+    const yard = los + gain;
+    if (yard < GOAL && yard !== lineToGain) {
+      hLine(yard, '#e3262f', 6);
+      labelLine(yard, `+${gain} YDS`, '#e3262f');
+    }
+  }
+  if (!goalToGo()) hLine(lineToGain, '#ffe600', 8);
+
+  // White sidelines and end lines
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(0, screenY(MAX_ROW), COLS * TILE, (MAX_ROW - MIN_ROW + 1) * TILE);
+
+  // Yard numbers with arrows toward the closest end zone
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 24px Arial';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let yard = 10; yard < GOAL; yard += 10) {
+    const n = Math.min(yard, GOAL - yard);
+    const label = yard < 50 ? `▼${n}` : yard > 50 ? `▲${n}` : '▲50▼';
+    const y = screenY(yard) + TILE;
+    for (const x of [TILE / 2, COLS * TILE - TILE / 2]) {
+      ctx.fillStyle = '#1d6b2d';
+      ctx.fillRect(x - 32, y - 14, 64, 28);
+      ctx.fillStyle = '#fff';
+      ctx.fillText(label, x, y + 1);
+    }
+  }
+
+  for (const g of goons.values()) drawGoon(g);
+  if (active && !downed) {
+    ctx.fillStyle = 'rgba(255, 255, 255, .55)';
+    ctx.beginPath();
+    ctx.arc(screenX(player.x) + TILE / 2, screenY(player.y) + TILE / 2, TILE * 0.42, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  drawPlayer();
+
+  if (target) {
+    drawTarget();
+    if (phase !== 'countdown') drawBall();   // until the snap it's in your hand
+  }
+}
+
+// Drawn after the player and goons so it is never hidden.
+function drawTarget() {
+  const cx = screenX(target.x) + TILE / 2;
+  const above = target.y > player.y + 4, below = target.y < player.y - 2;
+  if (above || below) {       // off screen: point toward it
+    const edge = above ? 6 : canvas.height - 6, dir = above ? 1 : -1;
+    ctx.fillStyle = '#ff8c1a';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(cx, edge);
+    ctx.lineTo(cx - 18, edge + 24 * dir);
+    ctx.lineTo(cx + 18, edge + 24 * dir);
+    ctx.closePath();
+    ctx.stroke(); ctx.fill();
+    ctx.font = 'bold 18px Arial';
+    ctx.lineWidth = 4;
+    const label = `${Math.abs(target.y - player.y)} yds`;
+    ctx.strokeText(label, cx, edge + 38 * dir);
+    ctx.fillText(label, cx, edge + 38 * dir);
+    return;
+  }
+  const cy = screenY(target.y) + TILE / 2;
+  for (const [color, width] of [['#000', 11], ['#ff8c1a', 7]]) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.arc(cx, cy, TILE * 0.38, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+}
+
+function drawBall() {
+  const t = Math.min(1, passTime / PASS_MS);
+  const x = passStart.x + (target.x - passStart.x) * t;
+  const y = passStart.y + (target.y - passStart.y) * t;
+  // Nose points along the flight path; the spin follows the pass timer.
+  ctx.save();
+  ctx.translate(screenX(x) + TILE / 2, screenY(y) + TILE / 2);
+  ctx.rotate(Math.atan2(target.x - passStart.x, target.y - passStart.y));
+  const frame = Math.floor(passTime / SPIN_FRAME_MS) % ballFrames.length;
+  ctx.drawImage(ballFrames[frame], -BALL_SIZE / 2, -BALL_SIZE / 2, BALL_SIZE, BALL_SIZE);
+  ctx.restore();
+  // Time left on the pass
+  ctx.fillStyle = 'rgba(0,0,0,.7)';
+  ctx.fillRect(canvas.width - 130, canvas.height - 40, 120, 30);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 18px Arial';
+  ctx.fillText(`PASS ${((PASS_MS - passTime) / 1000).toFixed(1)}s`, canvas.width - 70, canvas.height - 24);
+}
+
+function updatePowers() {
+  const chips = Object.entries(POWERS)
+    .filter(([id]) => owned[id] || active === id)
+    .map(([id, p]) => active === id ? `<span class="active">${p.name} ACTIVE</span>`
+                                    : `<span class="ready">${p.name} &middot; next ${p.play}</span>`)
+    .join('') || `<span>Gains of 10+ yds can earn a power-up (40+ guarantees one)</span>`;
+  if ($('powers').dataset.chips !== chips) $('powers').innerHTML = $('powers').dataset.chips = chips;
+}
+
+function updatePanel() {
+  updatePowers();
+  $('time').textContent = timeText();
+  $('score').textContent = `KIDS ${score} - 20 GOONS`;
+  $('down').textContent = ordinal(down);
+  $('togoLabel').textContent = goalToGo() ? 'TO END ZONE' : 'TO GAIN';
+  // Between downs the player sits on the old play, so measure from the new line of scrimmage.
+  const from = phase === 'result' || phase === 'over' ? los : player.y;
+  $('togo').textContent = `${Math.max(0, (goalToGo() ? GOAL : lineToGain) - from)} yds`;
+}
+
+// ---------- Input ----------
+const MOVES = {
+  KeyW: [0, 1], ArrowUp: [0, 1], KeyS: [0, -1], ArrowDown: [0, -1],
+  KeyA: [-1, 0], ArrowLeft: [-1, 0], KeyD: [1, 0], ArrowRight: [1, 0]
+};
+
+addEventListener('keydown', e => {
+  const dir = MOVES[e.code];
+  const confirm = e.code === 'Enter' || e.code === 'NumpadEnter' || e.code === 'Space';
+  if (!dir && !confirm) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  if (dir) held.set(e.code, 0);
+  if (phase === 'play' && dir) move(...dir);
+  else if (phase === 'select' && dir && dir[0]) choosePlay(dir[0] < 0 ? 'PASS' : 'RUN');
+  else if (phase === 'result' && (confirm || (dir && dir[0]))) afterResult();
+  else if ((phase === 'intro' || phase === 'over') && confirm) newGame();
+});
+
+addEventListener('keyup', e => held.delete(e.code));
+// A key released while the window is unfocused sends no keyup.
+addEventListener('blur', () => held.clear());
+
+// ---------- Main loop ----------
+let last = performance.now();
+function frame(now) {
+  // Capping the step pauses the game while the tab is hidden.
+  const dt = Math.min(100, Math.max(0, now - last));
+  last = now;
+  update(dt);
+  draw();
+  updatePanel();
+  requestAnimationFrame(frame);
+}
+
+newGame();
+phase = 'intro';
+show(`<h1>GOON GRIDIRON</h1>
+  <p>It's you against all of them.<br>Score 3 touchdowns in 2 minutes of game clock.</p>
+  <button onclick="newGame()">Start Game</button>`);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
